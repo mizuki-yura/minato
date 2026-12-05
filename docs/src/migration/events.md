@@ -111,10 +111,10 @@ OnMinuteChange => {
 ```
 ```text
 \0OnRandomTalkが呼ばれる\e
-\e
+(204)
 ```
 
-2行目の `\e` は、`OnMinuteChange` に対して湊が「何も喋らない」で返した応答です。`OnSecondChange` など、他のイベントは普通に自分で定義できます。
+2行目の `(204)` は、`OnMinuteChange` に対して湊が何も返さなかったことを表します。`OnSecondChange` など、他のイベントは普通に自分で定義できます。
 
 ## ③ 里々独自のイベントは自分で作る
 
@@ -161,7 +161,6 @@ OnMouseMove => {
 | 何を | 内容 |
 |---|---|
 | 応答の末尾に `\e` を付ける | トークが出力した内容の最後に必ず付きます。出力が空だと、何も返しません（204） |
-| `OnBoot`、`OnMinuteChange` の末尾に `\![get,property,OnGotVirtualTime,…]` を付ける | SSPの仮想時刻を取るためです。届いた時刻が `now` に入ります。`OnGotVirtualTime` は湊が内部で消費するので、自分では定義できません |
 | `OnAITalk` を `OnRandomTalk` に読み替える | 上記 |
 | `OnRandomTalk` の結果を `save.last_talk` に保存する | **書いた覚えのない変数が `save.json` に入ります。** 直前のランダムトークのさくらスクリプトが入っています。不要なら無視して構いません |
 | `Status` ヘッダを `status` に展開する | `status.talking`, `status.choosing`, `status.minimizing`, `status.induction`, `status.passive`, `status.timecritical`, `status.nouserbreak`, `status.online`（真偽値）、`status.raw`（元の文字列） |

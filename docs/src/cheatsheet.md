@@ -160,7 +160,7 @@ OnMouseDoubleClick => {
 - 候補は直前のトークをなるべく避け、全候補が出そろうまで同じものは選ばれません。
 - **now**: `now.年` `now.月` `now.日` `now.時` `now.分` `now.秒` `now.曜日`。`now.曜日` は**0が月曜**、6が日曜です。
 - **reference**: SSPから届いた付加情報です。`reference["0"]` または `reference.0` で読みます。値は文字列です。
-- `OnAITalk`・`OnMinuteChange`・`OnGotVirtualTime` は湊が内部で処理するので、定義しても呼ばれません。
+- `OnAITalk`・`OnMinuteChange` は湊が内部で処理するので、定義しても呼ばれません。
 
 → [条件フィルタ](talk/cond.md)・[ランダムトークの仕組み](talk/random.md)・[now・referenceの使い方](talk/now.md)
 

@@ -20,7 +20,7 @@ const IO_TIMEOUT: Duration = Duration::from_millis(500);
 /// その場合はここでの待機がSSP自体のフリーズとして観測される。
 /// 各タイムアウトを短く設定しているのはその影響を最小化するためであり、
 /// 根本的な解消（非同期化）ではない。
-/// 頻繁に呼ぶ・応答を急がない用途では、OnGotVirtualTimeで使っている
+/// 頻繁に呼ぶ・応答を急がない用途では、
 /// \![get,property,...] の非同期パターン（投げて後続イベントで受け取る）を優先すること。
 pub fn get_property(prop_name: &str) -> String {
     sstp_execute_get_property(prop_name, DEFAULT_SSTP_ADDR).unwrap_or_default()

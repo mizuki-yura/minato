@@ -14,7 +14,21 @@ use crate::parser::{
 use indexmap::IndexMap;
 
 use crate::runtime::{TalkSelector, simple_rand};
-use chrono::{Datelike, Timelike, Utc, NaiveDate};
+use chrono::{Datelike, Timelike, NaiveDate, NaiveDateTime};
+
+/// 台本の `now` や `days_since` に使う現在時刻。
+/// SSP 2.9.11以降はOSの時計そのものを仮想時刻に差し替えるので、
+/// ここで取るローカル時刻がそのままSSPの仮想時刻になる。
+fn current_local_time() -> NaiveDateTime {
+    // デバッグビルドだけ、テストから時刻を差し込めるようにする（例: "2026-11-03 12:00:00"）
+    #[cfg(debug_assertions)]
+    if let Ok(s) = std::env::var("MINATO_TEST_NOW") {
+        if let Ok(t) = NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S") {
+            return t;
+        }
+    }
+    chrono::Local::now().naive_local()
+}
 
 // ── ランタイム値 ──────────────────────────────────────────
 
@@ -1408,14 +1422,14 @@ impl Codegen {
     fn inject_talk_locals(
         &mut self,
         refs: &HashMap<String, String>,
-        virtual_time: Option<(i32, u32, u32, u32, u32, u32)>,
+        fixed_time: Option<(i32, u32, u32, u32, u32, u32)>,
     ) {
         let ref_map: IndexMap<String, Value> = refs.iter()
             .map(|(k, v)| (k.clone(), Value::Str(v.clone())))
             .collect();
         self.env.set_local("reference", Value::Map(ref_map));
 
-        let (y, mo, d, h, mi, s, wd) = match virtual_time {
+        let (y, mo, d, h, mi, s, wd) = match fixed_time {
             Some((y, mo, d, h, mi, s)) => {
                 let wd = NaiveDate::from_ymd_opt(y, mo, d)
                     .map(|dt| dt.weekday().num_days_from_monday())
@@ -1423,9 +1437,7 @@ impl Codegen {
                 (y as f64, mo as f64, d as f64, h as f64, mi as f64, s as f64, wd as f64)
             }
             None => {
-                use chrono::FixedOffset;
-                let jst = FixedOffset::east_opt(9 * 3600).unwrap();
-                let now = Utc::now().with_timezone(&jst);
+                let now = current_local_time();
                 (
                     now.year() as f64, now.month() as f64, now.day() as f64,
                     now.hour() as f64, now.minute() as f64, now.second() as f64,
@@ -1473,7 +1485,7 @@ pub fn gen_event(
     event: &str,
     candidates: &[Talk],
     refs: &HashMap<String, String>,
-    virtual_time: Option<(i32, u32, u32, u32, u32, u32)>,
+    fixed_time: Option<(i32, u32, u32, u32, u32, u32)>,
 )  -> Option<String> {
  
 
@@ -1482,7 +1494,7 @@ pub fn gen_event(
               self.spoken_scopes.clear();
 self.current_scope = None;
     self.env.push_scope();
-    self.inject_talk_locals(refs, virtual_time);
+    self.inject_talk_locals(refs, fixed_time);
 
     let alive = self.filter_alive(candidates);
 
@@ -1525,7 +1537,7 @@ self.current_scope = None;
         &mut self,
         talk: &Talk,
         refs: &HashMap<String, String>,
-        virtual_time: Option<(i32, u32, u32, u32, u32, u32)>,
+        fixed_time: Option<(i32, u32, u32, u32, u32, u32)>,
     ) -> String {
         #[cfg(debug_assertions)]
         append_log!(format!("globals keys: {:?}", self.env.globals.keys().collect::<Vec<_>>()));
@@ -1535,7 +1547,7 @@ self.current_scope = None;
 self.current_scope = None;
         self.current_loc = None;
         self.env.push_scope();
-        self.inject_talk_locals(refs, virtual_time);
+        self.inject_talk_locals(refs, fixed_time);
 
         let mut out = String::new();
         for stmt in &talk.body {
@@ -1975,13 +1987,11 @@ else {
                                             let tm = m.get("月").map(|v| v.as_number() as u32).unwrap_or(1);
                                             let td = m.get("日").map(|v| v.as_number() as u32).unwrap_or(1);
                                             NaiveDate::from_ymd_opt(ty, tm, td).unwrap_or_else(|| {
-                                                use chrono::FixedOffset;
-                                                Utc::now().with_timezone(&FixedOffset::east_opt(9*3600).unwrap()).date_naive()
+                                                current_local_time().date()
                                             })
                                         }
                                         _ => {
-                                            use chrono::FixedOffset;
-                                            Utc::now().with_timezone(&FixedOffset::east_opt(9*3600).unwrap()).date_naive()
+                                            current_local_time().date()
                                         }
                                     };
                                     Value::Number((today - start).num_days() as f64)
@@ -3102,7 +3112,7 @@ OnBoot => {
     }
 
     #[test]
-    fn test_days_since_virtual_time() {
+    fn test_days_since_fixed_time() {
         let src = r#"OnBoot => {
     湊: ${days_since(2026, 1, 1)}日。
 }"#;

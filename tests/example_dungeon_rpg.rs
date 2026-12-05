@@ -13,7 +13,6 @@ use encoding_rs::SHIFT_JIS;
 use winapi::shared::minwindef::HGLOBAL;
 use winapi::um::winbase::{GlobalAlloc, GlobalFree, GMEM_FIXED};
 
-const GET_PROPERTY_SUFFIX_HEAD: &str = "\\![get,property,OnGotVirtualTime,";
 const MENU: &str = "\\q[探索する,OnExplore]\\n\\q[持ち物,OnBag]\\n\\q[店,OnShop]";
 const BATTLE: &str = "\\q[戦う,OnAttack]\\n\\q[逃げる,OnMenu]";
 
@@ -84,10 +83,7 @@ fn value_of(id: &str, resp: &str) -> String {
     let v = resp.lines()
         .find_map(|l| l.strip_prefix("Value: "))
         .unwrap_or_else(|| panic!("{} の応答にValueが無い: {}", id, resp));
-    match v.find(GET_PROPERTY_SUFFIX_HEAD) {
-        Some(i) => format!("{}\\e", &v[..i]),
-        None => v.to_string(),
-    }
+    v.to_string()
 }
 
 fn talk(id: &str, r#ref: &str) -> String {

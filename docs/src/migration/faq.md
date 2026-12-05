@@ -273,7 +273,6 @@ OnRandomTalk => {
 
 ## その他、確認しておきたいこと
 
-- **応答の末尾に `\![get,property,OnGotVirtualTime,…]` が付く**のは、`OnBoot` と `OnMinuteChange` だけです（[3.](events.md)）。
 - 湊は、`func` と同じ名前のトークがあるとき、`func` を優先します。
 - 半角と全角の違い（`A` と `Ａ`、`1` と `１`）は、湊では**別のもの**として扱われます。
 

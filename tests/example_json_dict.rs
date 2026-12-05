@@ -14,7 +14,6 @@ use winapi::shared::minwindef::HGLOBAL;
 use winapi::um::winbase::{GlobalAlloc, GlobalFree, GMEM_FIXED};
 
 const CONF: &str = "[characters]\n\"うきわ君\" = '\\0'\n";
-const GET_PROPERTY_SUFFIX_HEAD: &str = "\\![get,property,OnGotVirtualTime,";
 
 fn alloc(bytes: &[u8]) -> HGLOBAL {
     unsafe {
@@ -63,10 +62,7 @@ fn value_of(id: &str, resp: &str) -> String {
     let v = resp.lines()
         .find_map(|l| l.strip_prefix("Value: "))
         .unwrap_or_else(|| panic!("{} の応答にValueが無い: {}", id, resp));
-    match v.find(GET_PROPERTY_SUFFIX_HEAD) {
-        Some(i) => format!("{}\\e", &v[..i]),
-        None => v.to_string(),
-    }
+    v.to_string()
 }
 
 fn topics(master: &Path) -> Vec<String> {

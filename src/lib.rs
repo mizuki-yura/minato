@@ -57,7 +57,6 @@ struct ManatoState {
     talks: HashMap<String, Vec<Talk>>,
     ghost_dir: PathBuf,
     next_talk_time: Instant,
-    virtual_time: Option<(i32, u32, u32, u32, u32, u32)>,
     /// ロードを止めた診断（構文エラー・preprocessエラー・静的解析のerror）。並び替え済み。
     parse_error: Option<Vec<Diagnostic>>,
     /// 台本のロードに失敗した状態か。parse_errorはOnBootで一度だけ返すため
@@ -423,7 +422,6 @@ let (all_talks, all_funcs, all_globals) = match load_program_guarded(&main) {
             talks: HashMap::new(),
             ghost_dir: dir.to_path_buf(),
             next_talk_time: next_talk_time(config.settings.talk_interval_secs, config.settings.talk_jitter_secs),
-            virtual_time: None,
             parse_error: Some(msg),
             load_failed:true,
            init_errors,
@@ -444,7 +442,6 @@ Err(LoadError::ParseError(diags, _err_path)) => {
         talks: HashMap::new(),
         ghost_dir: dir.to_path_buf(),
         next_talk_time: next_talk_time(config.settings.talk_interval_secs, config.settings.talk_jitter_secs),
-        virtual_time: None,
         parse_error: Some(msg),
         load_failed:true,
         init_errors,
@@ -494,7 +491,6 @@ if !error_only.is_empty() {
         talks: HashMap::new(),
         ghost_dir: dir.to_path_buf(),
         next_talk_time: next_talk_time(config.settings.talk_interval_secs, config.settings.talk_jitter_secs),
-        virtual_time: None,
         parse_error: Some(msg),
         load_failed:true,
         init_errors,
@@ -581,8 +577,9 @@ if let Some(codegen::Value::Map(ref m)) = codegen.env.globals.get("system") {
         append_log!(format!("talk_jitter overridden: {}", talk_jitter_secs));
     }
     if let Some(v) = m.get("debug_log") {
+        // 無効にする場合もログに残るよう、切り替える前に書く
+        append_log!(format!("debug_log overridden by system.debug_log: {}", v.as_bool()));
         DEBUG_LOG.store(v.as_bool(), Ordering::Relaxed);
-        append_log!(format!("debug_log overridden: {}", v.as_bool()));
     }
 }
 
@@ -591,7 +588,6 @@ Ok(ManatoState {
     talks,
     ghost_dir: dir.to_path_buf(),
     next_talk_time: next_talk_time(talk_interval_secs, talk_jitter_secs),
-    virtual_time: None,
     parse_error: None,
     load_failed:false,
     init_errors,
@@ -684,13 +680,11 @@ if state.parse_error.is_some() {
     
     // ランダムトーク判定
 let actual_event = if event == "OnMinuteChange" {
-    // ↓先に仮想時刻取得を返す
-    let script = "\\![get,property,OnGotVirtualTime,system.year,system.month,system.day,system.hour,system.minute,system.second]\\e".to_string();
     if parse_reference(req, 3) != "1" {
-        return shiori_response(&script);
+        return not_found_response();
     }
     if Instant::now() < state.next_talk_time {
-        return shiori_response(&script);
+        return not_found_response();
     }
     state.next_talk_time = next_talk_time(state.talk_interval_secs, state.talk_jitter_secs);
     "OnRandomTalk".to_string()
@@ -700,17 +694,6 @@ let actual_event = if event == "OnMinuteChange" {
     } else {
         event.clone()
     };
-if actual_event == "OnGotVirtualTime" {
-    let y  = parse_reference(req, 0).parse::<i32>().unwrap_or(2026);
-    let mo = parse_reference(req, 1).parse::<u32>().unwrap_or(1);
-    let d  = parse_reference(req, 2).parse::<u32>().unwrap_or(1);
-    let h  = parse_reference(req, 3).parse::<u32>().unwrap_or(0);
-    let mi = parse_reference(req, 4).parse::<u32>().unwrap_or(0);
-    let s  = parse_reference(req, 5).parse::<u32>().unwrap_or(0);
-    state.virtual_time = Some((y, mo, d, h, mi, s));
-    append_log!(format!("virtual_time set: {}-{}-{} {}:{}:{}", y, mo, d, h, mi, s));
-    return not_found_response();
-}
 
 
 // 変更後
@@ -739,7 +722,7 @@ state.codegen.env.globals.insert("status".to_string(), Value::Map(status_map));
         &actual_event,
         &candidates,
         &refs,
-        state.virtual_time,
+        None,
     ) {
         Some(s) => s,
     None => {
@@ -781,19 +764,6 @@ if let Some(Value::Map(ref m)) = state.codegen.env.globals.get("system") {
     }
 }
 
-// OnBootとOnMinuteChangeは末尾にget,propertyを付け足す
-if actual_event == "OnBoot" || actual_event == "OnMinuteChange" {
-    let script_without_e = script.trim_end_matches("\\e");
-    let full_script = format!(
-        "{}\\![get,property,OnGotVirtualTime,system.year,system.month,system.day,system.hour,system.minute,system.second]\\e",
-        script_without_e
-    );
-    return if errors.is_empty() {
-        shiori_response(&full_script)
-    } else {
-        shiori_response_with_error(&full_script, &errors)
-    };
-}
     if errors.is_empty() {
         shiori_response(&script)
     } else {

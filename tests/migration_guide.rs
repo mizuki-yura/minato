@@ -15,9 +15,8 @@
 //     OnMouseClick[3|Head]  … Reference0=3, Reference1=Head を付けて送る
 //     @reload               … unload → loadu（再起動）
 //     @save                 … その時点の save.json の "save" を1行のJSONで出力
+//     @now[2026|11|3|12|0|0] … 以降のイベントで now を 2026-11-03 12:00:00 にする（出力なし）
 // - 応答が 204 のときは「(204)」と書く。
-// - OnBoot / OnMinuteChange の応答末尾に湊が付け足す
-//   `\![get,property,OnGotVirtualTime,...]` は取り除いて比較する。
 // - config.toml は湊(\0)と助手(\1)を登録した固定内容。
 //
 // STATEがプロセス全体で1つなので、全サンプルを1つのテスト関数で直列に実行する。
@@ -31,7 +30,6 @@ use winapi::shared::minwindef::HGLOBAL;
 use winapi::um::winbase::{GlobalAlloc, GlobalFree, GMEM_FIXED};
 
 const CONF: &str = "[characters]\n\"湊\" = \"\\\\0\"\n\"助手\" = \"\\\\1\"\n";
-const GET_PROPERTY_SUFFIX_HEAD: &str = "\\![get,property,OnGotVirtualTime,";
 
 fn alloc(bytes: &[u8]) -> HGLOBAL {
     unsafe {
@@ -86,11 +84,7 @@ fn value_of(resp: &str) -> String {
     }
     for l in resp.lines() {
         if let Some(v) = l.strip_prefix("Value: ") {
-            let v = match v.find(GET_PROPERTY_SUFFIX_HEAD) {
-                Some(i) => format!("{}\\e", &v[..i]),
-                None => v.to_string(),
-            };
-            return v;
+            return v.to_string();
         }
     }
     format!("(no Value: {})", resp.lines().next().unwrap_or(""))
@@ -224,6 +218,8 @@ impl MasterDir {
 }
 
 fn run_sample(s: &Sample) -> Result<(), String> {
+    // 前のサンプルが途中で失敗して @now が残っていても影響しないようにする
+    std::env::remove_var("MINATO_TEST_NOW");
     // 本番と同じ (ゴーストのホーム)/ghost/master 構成にする。
     // file_read/file_write のパスはホームからの相対パスで、書き込みは ghost/master 配下限定。
     let home = tempfile::tempdir().unwrap();
@@ -263,6 +259,9 @@ fn run_sample(s: &Sample) -> Result<(), String> {
                 return Err("再ロードに失敗".to_string());
             }
             actual.push("(reload)".to_string());
+        } else if let Some(t) = tok.strip_prefix("@now[").and_then(|t| t.strip_suffix(']')) {
+            let p: Vec<u32> = t.split('|').map(|x| x.parse().unwrap()).collect();
+            std::env::set_var("MINATO_TEST_NOW", format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", p[0], p[1], p[2], p[3], p[4], p[5]));
         } else if tok == "@save" {
             minato::unload(); // 保存を確定させる
             actual.push(save_json_compact(dir.path()));
@@ -274,6 +273,7 @@ fn run_sample(s: &Sample) -> Result<(), String> {
             actual.push(value_of(&send(&id, &refs)));
         }
     }
+    std::env::remove_var("MINATO_TEST_NOW");
     minato::unload();
     if actual == s.expected {
         Ok(())
