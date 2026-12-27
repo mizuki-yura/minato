@@ -59,6 +59,7 @@ pub mod rule {
     pub const LOOP_CONTROL_OUTSIDE_LOOP: &str = "loop-control-outside-loop";
     pub const DRAW_TARGET: &str = "draw-target";
     pub const DRAW_IN_CONDITION: &str = "draw-in-condition";
+    pub const SAVE_NOW_IN_CONDITION: &str = "save-now-in-condition";
     // 以下2つは静的解析ではなく、読み込み前の前処理（parser::preprocess_all）が出す
     pub const CODE_IN_DIALOGUE: &str = "code-in-dialogue";
     pub const SCRIPT_BLOCK_AFTER_DIALOGUE: &str = "script-block-after-dialogue";
@@ -452,7 +453,20 @@ pub fn analyze(
 
     /// 同名のfunc/talkがなく、ビルトインの draw が呼ばれるか。
     fn is_builtin_draw(&self, name: &str) -> bool {
-        name == "draw" && !self.func_names.contains(name) && !self.talk_names.contains(name)
+        name == "draw" && !self.is_user_defined(name)
+    }
+
+    /// 同名のfunc/talkがあるか。あれば、ビルトインよりそちらが呼ばれる。
+    fn is_user_defined(&self, name: &str) -> bool {
+        self.func_names.contains(name) || self.talk_names.contains(name)
+    }
+
+    /// トークの条件の中の save_now を警告する。
+    fn check_save_now_call(&mut self, at: Pos<'_>, name: &str) {
+        if name == "save_now" && self.in_talk_cond && !self.is_user_defined(name) {
+            self.push_at(Level::Warning, rule::SAVE_NOW_IN_CONDITION, at,
+                "トークの条件の中で save_now を使っています。条件は候補を選ぶときに全部評価されるので、選ばれなかったトークでも保存されます".to_string());
+        }
     }
 
     /// ビルトインの draw の呼び出しを検査する。1つ目が変数でなければ書き戻せないのでエラー。
@@ -523,6 +537,7 @@ pub fn analyze(
             Expr::Call(name, args) => {
                 self.check_call_name(at, name);
                 self.check_draw_call(at, name, args);
+                self.check_save_now_call(at, name);
                 for a in args { self.check_expr(at, a); }
             }
             Expr::Array(items) => {
@@ -602,6 +617,7 @@ pub fn analyze(
             // 呼び出す名前そのものは check_stmt の Stmt::Call で見るので、ここでは引数だけ
             Stmt::Call(Expr::Call(name, args)) => {
                 self.check_draw_call(at, name, args);
+                self.check_save_now_call(at, name);
                 for a in args { self.check_expr(at, a); }
             }
             Stmt::Call(_) | Stmt::FuncDef { .. } | Stmt::Break | Stmt::Continue | Stmt::Script(_) => {}
@@ -1498,6 +1514,22 @@ OnBoot => {
         let w = by_rule(&d, rule::DRAW_IN_CONDITION);
         assert_eq!(w.len(), 1, "{:?}", d);
         assert_eq!(w[0].level, Level::Warning);
+    }
+
+    #[test]
+    fn test_save_now_in_talk_cond_warns() {
+        let d = analyze_src_with_globals("OnBoot if(save_now()) => {\n    湊: a\n}");
+        let w = by_rule(&d, rule::SAVE_NOW_IN_CONDITION);
+        assert_eq!(w.len(), 1, "{:?}", d);
+        assert_eq!(w[0].level, Level::Warning);
+        // 本文の中と、同名のfuncがあるときは警告しない
+        for src in [
+            "OnBoot => {\n    save_now()\n    湊: a\n}",
+            "func save_now() {\n    return true\n}\n\nOnBoot if(save_now()) => {\n    湊: a\n}",
+        ] {
+            let d = analyze_src_with_globals(src);
+            assert!(d.is_empty(), "{:?}", d);
+        }
     }
 
     #[test]

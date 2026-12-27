@@ -175,6 +175,7 @@ OnMouseDoubleClick => {
 talk_interval_secs = 300
 talk_jitter_secs = 180
 debug_log = false
+autosave_interval_secs = 300
 auto_newline = true
 ```
 
@@ -184,6 +185,7 @@ auto_newline = true
 | `talk_interval_secs` | `300` | ランダムトークの基本間隔（秒） |
 | `talk_jitter_secs` | `180` | 間隔の揺らぎ（秒） |
 | `debug_log` | `false` | `true` でログファイルを作る |
+| `autosave_interval_secs` | `300` | 自動保存の間隔（秒）。`0` で無効 |
 | `auto_newline` | `true` | 話者が戻ったとき、タグの直後に `\n` を入れる |
 
 - `talk_interval_secs`・`talk_jitter_secs`・`debug_log` は、2回目以降の起動では `save.json` の `system.*` が優先されます。
@@ -204,6 +206,7 @@ auto_newline = true
 | 条件 | `choose(条件, a, b)`、`talk_exists("名前")` |
 | 日付 | `days_since(年, 月, 日)`、`days_between(…)` |
 | デバッグ | `log(値)`（`debug_log = true` のとき `minato_debug.log` へ）、`talk_count("名前")`（同名トークの定義数。`if` の結果は関係ない） |
+| 保存 | `save_now()`（`save.json` にその場で保存。1イベント10回まで） |
 | 外部連携 | `get_property("…")`、`saori("x.dll", …)`（合わせて1イベント10回まで） |
 | ファイル・JSON | `file_read` `file_write` `json_parse` `json_stringify` |
 

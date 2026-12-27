@@ -43,6 +43,7 @@ OnBoot => {
 talk_interval_secs = 300    # ランダムトークの基本間隔（秒）
 talk_jitter_secs = 180      # ランダムトークの揺らぎ（秒）
 debug_log = false           # trueにするとminato_load.logなどを生成する
+autosave_interval_secs = 300 # 自動保存の間隔（秒）。0で無効
 auto_newline = true         # 話者が戻ったときに \n を自動で挿入するか
 encoding = "UTF-8"          # SSPに返す応答の文字コード（"UTF-8" か "Shift_JIS"）
 ```
@@ -63,6 +64,17 @@ encoding = "UTF-8"          # SSPに返す応答の文字コード（"UTF-8" か
 各ファイルの内容は[ファイル構成](../basic/files.md)を参照してください。
 動作がおかしいときのデバッグに使います。
 リリース時は `false` に戻してください。
+
+### autosave_interval_secs
+
+起動中に `save.json` へ自動で保存する間隔です。デフォルトは300秒（5分）で、`0` にすると自動保存しません。
+
+- SSPから毎分届く `OnMinuteChange` のときに確かめるので、実際の間隔は最大で1分ほど長くなります。60秒より短くしても、保存は1分に1回までです。
+- 前回保存した内容から変わっていなければ、書き込みません。
+- `0` にしても、終了時・再読み込み時の保存と `save_now()` は動きます。
+- `talk_interval_secs` などと違って `save.json` には保存されないので、いつも `config.toml` の値が使われます。
+
+保存のしくみは[global / save](../data/global.md#保存のタイミング)を参照してください。
 
 ### auto_newline
 

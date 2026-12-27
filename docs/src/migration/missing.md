@@ -45,7 +45,7 @@
 | コミュニケート（`→`、`＄Value0`） | ✕ | 専用構文はない。受け取る側は `OnCommunicate` を普通のイベントとして書ける |
 | アンカー辞書（自動アンカー） | ✕ | 専用構文はない。`\_a[ID]` はさくらスクリプトなので使える |
 | 辞書リロード、`＄辞書フォルダ`、マルチキャラ辞書切り替え | ✕ | `include` による静的な分割のみ |
-| セーブ関連（`＄手動セーブ`、`＄自動セーブ間隔`、`＄セーブデータ暗号化`） | ✕ | 保存は終了時と再読み込み時だけ（[9.](savedata.md)） |
+| セーブ関連（`＄手動セーブ`、`＄自動セーブ間隔`、`＄セーブデータ暗号化`） | △ | 手動は `save_now()`、間隔は `config.toml` の `autosave_interval_secs`。暗号化はない（[9.](savedata.md)） |
 
 ### 関数
 
@@ -88,6 +88,7 @@ YAYAの機能の対応は[付録A](yaya.md)にまとめています。主なも�
 | `[characters]` | キャラ名とさくらスクリプトのタグ（必須） |
 | `[settings]` `talk_interval_secs` `talk_jitter_secs` | ランダムトークの間隔。**初回起動後は `save.json` が優先される**（[9.](savedata.md#configtoml-の間隔設定は-savejson-が勝つ)） |
 | `[settings]` `debug_log` | `true` でログを出す。同上 |
+| `[settings]` `autosave_interval_secs` | 自動保存の間隔（既定300秒、`0` で無効）。`save.json` には保存されず、いつもこの値が使われる |
 | `[settings]` `auto_newline` | 話者に戻るときの自動 `\n`（既定 `true`） |
 | `[settings]` `shuffle_reset` | **読み込まれるが、使われない。** 設定しても動作は変わらない |
 | `[settings]` `encoding` | SSPに返す応答の文字コード。`"UTF-8"`（既定）か `"Shift_JIS"`（[10.](encoding.md#shift_jis-で返す)） |
@@ -102,6 +103,7 @@ YAYAの機能の対応は[付録A](yaya.md)にまとめています。主なも�
 | `foreach` の要素数 | 2000個 | 以降を無視して警告 |
 | 再帰・入れ子の `call` の深さ | 約100（101段目まで） | それ以上は呼ばれない |
 | `saori()` と `get_property()` の合計 | 1イベントあたり10回 | 呼ばずに空の値を返す。警告が出るのは `saori()` だけ（`get_property()` はログのみ） |
+| `save_now()` での書き込み | 1イベントあたり10回 | 保存せずに `false` を返して警告 |
 | SAORIの応答待ち | 5秒 | 打ち切り、そのSAORIは以後呼ばれない |
 | 台本の `{ }` `( )` `[ ]` の入れ子の深さ | 200 | 読み込みエラー |
 | `file_read` で読めるファイルの大きさ | 1MB | 読めず（`null`）、警告 |

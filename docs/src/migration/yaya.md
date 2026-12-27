@@ -55,7 +55,7 @@ YAYAでゴーストを作ってきた人が、湊に移るときの差分をま�
 - 関数のオプション（`: sequential` など。`: nonoverlap` に当たる動きは、同名トークで常に働く）
 - 型の判定関数（`GETTYPE` など）
 - 1行ずつ読むファイル操作、ファイルの削除、フォルダの列挙（`FOPEN`、`FREAD`、`FDEL`、`FENUM` など）
-- `SAVEVAR`、`RESTOREVAR`（湊の保存は自動で、`save` の下だけ）
+- `RESTOREVAR`（`SAVEVAR` に当たるのは `save_now()`。保存されるのは `save` の下だけ）
 - システム辞書（`yaya_shiori3.dic`）が提供している定型の関数
 
 詳しくは[11. 里々／YAYAにあるが湊にない機能](missing.md)を参照してください。

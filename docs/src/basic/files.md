@@ -58,7 +58,8 @@ OnBoot => {
 
 ## save.json
 
-`global save.*` で保存したデータが自動的にここに書き込まれます。
+`global save.*` で保存したデータが自動的にここに書き込まれます（[保存のタイミング](../data/global.md#保存のタイミング)）。
+起動中も書き込まれるので、手で書き換えるときは、先にゴーストを終了してください。
 手動で編集する必要はありません。
 
 ## 自動的に作られるその他のファイル
@@ -71,7 +72,7 @@ OnBoot => {
 | `minato_request.log` | `debug_log = true` のときの、直近にSSPから届いたリクエストの内容（イベントごとに上書きされます） |
 | `minato_debug.log` | `debug_log = true` のときに、台本の `log()` が書き出すログ（追記されます） |
 | `save.json.corrupt.bak` | `save.json` が壊れていて読めなかったときに、元のファイルを退避したもの |
-| `save.json.panic.bak` | 湊の内部エラーのあとに保存するとき、上書き前の `save.json` を退避したもの |
+| `save.json.panic.bak` | 湊の内部エラーのあと、最初に保存するときに、上書き前の `save.json` を退避したもの |
 | `save.json.panic.bak.notified` | `save.json.panic.bak` について、警告をもう表示したことを示す空のファイル。これがあると、同じ退避について警告は繰り返し表示されません |
 | `save.json.tmp` | `save.json` を保存している最中の一時ファイル。保存が終わると `save.json` に置き換わり、消えます |
 | `(ファイル名).minato.tmp` | `file_write()` で書き込んでいる最中の一時ファイル。書き込みが終わると消えます |

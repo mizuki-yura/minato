@@ -10,6 +10,7 @@ mod json;
 mod config;
 mod runtime;
 mod saori;
+mod save;
 pub mod analyzer;
 pub mod diagnostic;
 // CLI・GUIチェッカー共通の読み込み〜解析処理
@@ -34,6 +35,7 @@ use crate::analyzer::Analyzer;
 use crate::diagnostic::{Diagnostic, Level, render_legacy, render_header, render_balloon_list, sort_diagnostics};
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use crate::save::{save_globals, CORRUPT_BAK, PANIC_BAK, PANIC_BAK_NOTIFIED, PERSISTED_SYSTEM_KEYS};
 
 
 static DEBUG_LOG: AtomicBool = AtomicBool::new(false);
@@ -42,13 +44,6 @@ static DEBUG_LOG: AtomicBool = AtomicBool::new(false);
 /// [settings] encoding で決まる。ロード前やconfig.tomlが読めないときはUTF-8。
 static RESPONSE_UTF8: AtomicBool = AtomicBool::new(true);
 
-/// このロード期間中に一度でもパニックが起きたか。
-/// requestはcatch_unwindでパニックを握り潰すため、パニック後も
-/// 通常どおりリクエスト処理が続き、中途半端なcodegen状態のまま
-/// unload/loaduでsave.jsonが上書きされうる。保存自体は続けるが
-/// （パニック後の正常な変更まで捨てるほうが損失が大きい）、
-/// 上書き前の内容を.bakに退避してユーザーが手で戻せるようにする。
-static PANICKED: AtomicBool = AtomicBool::new(false);
 // ── グローバル状態 ────────────────────────────────────────
 
 
@@ -78,10 +73,6 @@ static STATE: Lazy<Mutex<Option<ManatoState>>> = Lazy::new(|| Mutex::new(None));
 static LOG_DIR: Lazy<Mutex<PathBuf>> = Lazy::new(|| Mutex::new(PathBuf::new()));
 use encoding_rs::SHIFT_JIS;
 
-const PERSISTED_SYSTEM_KEYS: &[&str] = &["talk_interval", "talk_jitter", "debug_log"];
-const PANIC_BAK: &str = "save.json.panic.bak";
-const PANIC_BAK_NOTIFIED: &str = "save.json.panic.bak.notified";
-const CORRUPT_BAK: &str = "save.json.corrupt.bak";
 
 /// SSPからFFI境界で渡される長さ(c_long、符号あり)をusizeへ安全に変換する。
 /// 負値をそのまま`as usize`すると巨大な値になり、`from_raw_parts`で
@@ -296,7 +287,7 @@ pub extern "C" fn request(h: HGLOBAL, len: *mut c_long) -> HGLOBAL {
             .or_else(|| e.downcast_ref::<String>().map(|s| s.as_str()))
             .unwrap_or("unknown panic");
         append_log!(format!("request: panic: {}", _msg));
-        PANICKED.store(true, Ordering::Relaxed);
+        save::mark_panicked();
         error_response("panic")
     });
 
@@ -369,7 +360,7 @@ fn load_program_guarded(
     
     fn init(dir: &Path) -> Result<ManatoState, String> {
     // 新しいロード期間の開始。前回のパニック記録を引き継がない。
-    PANICKED.store(false, Ordering::Relaxed);
+    save::reset_panic_state();
 
     // LOG_DIR を ghost_dir に設定
     {
@@ -583,6 +574,9 @@ if let Some(codegen::Value::Map(ref m)) = codegen.env.globals.get("system") {
     }
 }
 
+// ここまで来たら台本もsystem.*も確定しているので、起動中の保存を許可する
+codegen.saver.start(dir, config.settings.autosave_interval_secs, Instant::now());
+
 Ok(ManatoState {
     codegen,
     talks,
@@ -615,10 +609,6 @@ fn apply_top_globals(
 // ── リクエスト処理 ────────────────────────────────────────
 
 fn handle_request(req: &str) -> String {
-    let refs = parse_all_references(req);
-    let event = parse_event(req);
-    append_log!(format!("handle_request: raw event=[{}], req.len={}", event, req.len()));
-
     // HWnd/Statusの反映から本処理まで、1回のロック取得だけで行う。
     // 以前はHWnd用・Status用・本処理用と3回に分けてlock_state()を
     // 呼んでおり、その都度ロックを解放していた。SSPが複数スレッドから
@@ -628,6 +618,24 @@ fn handle_request(req: &str) -> String {
     // の判定に使う）やstate.hwndを読んでしまう競合状態があった。
     // ロックを1回取得したまま最後まで保持することでこれを無くす。
     let mut s = lock_state();
+    let response = handle_request_locked(req, &mut s);
+
+    // 自動保存。SSPが毎分送るOnMinuteChangeを時計代わりにし、喋れないときや
+    // ランダムトークの時刻でないときも、イベントの処理が終わってから確かめる。
+    // ロックを保持したまま書く理由はsave::Saverのコメントを参照。
+    if parse_event(req) == "OnMinuteChange" {
+        if let Some(state) = s.as_mut() {
+            let cg = &mut state.codegen;
+            cg.saver.autosave(&cg.env.globals, &state.ghost_dir, Instant::now());
+        }
+    }
+    response
+}
+
+fn handle_request_locked(req: &str, s: &mut Option<ManatoState>) -> String {
+    let refs = parse_all_references(req);
+    let event = parse_event(req);
+    append_log!(format!("handle_request: raw event=[{}], req.len={}", event, req.len()));
 
     if let Some(hwnd_val) = parse_header(req, "HWnd") {
         if let Some(state) = s.as_mut() {
@@ -892,74 +900,6 @@ fn error_response(msg: &str) -> String {
 
 // ── セーブデータ ──────────────────────────────────────────
 
-/// `globals`はCodegen::env.globalsの複製（またはそれ相当）を渡すこと。
-/// あえて`&Codegen`ではなく`&HashMap<String, Value>`を受け取るのは、
-/// 呼び出し元（loadu/unload）がSTATEロックを保持したままこの関数の
-/// シリアライズ・ファイルI/Oを行わずに済むようにするため。
-/// ロック内で複製するのはglobals（ユーザーのセーブデータ、通常は小さい）
-/// だけでよく、Codegen全体（saori_cache等）を複製・保持する必要が無い。
-fn save_globals(globals: &HashMap<String, Value>, dir: &Path) -> Result<(), String> {
-    use std::io::Write;
-
-    let mut json_map: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
-
-    // save.* を保存
-    if let Some(Value::Map(m)) = globals.get("save") {
-        let save_json: serde_json::Map<String, serde_json::Value> = m.iter()
-            .filter_map(|(k, v)| persisted_json(k, v))
-            .collect();
-        json_map.insert("save".to_string(), serde_json::Value::Object(save_json));
-    }
-
-    // system.* を保存（読み取り専用項目は除く）
-    if let Some(Value::Map(m)) = globals.get("system") {
-        let mut system_json: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
-        for key in  PERSISTED_SYSTEM_KEYS {
-            if let Some((k, j)) = m.get(*key).and_then(|v| persisted_json(key, v)) {
-                system_json.insert(k, j);
-            }
-        }
-        if !system_json.is_empty() {
-            json_map.insert("system".to_string(), serde_json::Value::Object(system_json));
-        }
-    }
-    
-    if json_map.is_empty() { return Ok(()); }
-        
-    let json = serde_json::to_string_pretty(&json_map).map_err(|e| e.to_string())?;
-    let path = dir.join("save.json");
-
-    if PANICKED.load(Ordering::Relaxed) && path.exists() {
-    let bak = dir.join(PANIC_BAK);
-    match std::fs::copy(&path, &bak) {
-        Ok(_) => {
-            // 新しいインシデントなので、前回の通知済みマーカーは無効化する
-            let _ = std::fs::remove_file(dir.join(PANIC_BAK_NOTIFIED));
-            append_log!("panic backup written to save.json.panic.bak");
-        }
-        Err(_e) => append_log!(format!("panic backup failed: {}", _e)),
-    }
-}
-    let tmp = dir.join("save.json.tmp");
-    let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-    f.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
-}
-
-/// save.jsonに書く1項目をJSONに変換する。入れ子が深すぎる項目は飛ばす。
-/// 1項目のせいで保存全体が失敗すると、他の正常なセーブデータまで
-/// 失われるため、その項目だけを諦める。unload中で台本のwarningとして
-/// 出す先が無いので、ログにだけ残す。
-fn persisted_json(key: &str, v: &Value) -> Option<(String, serde_json::Value)> {
-    match json::value_to_json(v) {
-        Ok(j) => Some((key.to_string(), j)),
-        Err(_e) => {
-            append_log!(format!("save.json: 「{}」を保存しませんでした: {}", key, _e));
-            None
-        }
-    }
-}
-
 /// save.jsonのsystem.*を返り値として返す。
 /// system.*だけは「台本のトップレベルglobalより、save.jsonに永続化された値を
 /// 常に優先する」ため、apply_top_globals適用後にもう一度このsystem.*を
@@ -1072,6 +1012,7 @@ mod save_load_tests {
 
     #[test]
     fn test_roundtrip_primitives() {
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir();
         let mut cg = make_gen();
 
@@ -1106,6 +1047,7 @@ mod save_load_tests {
 
     #[test]
     fn test_roundtrip_float() {
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir();
         let mut cg = make_gen();
 
@@ -1133,6 +1075,7 @@ mod save_load_tests {
 
     #[test]
     fn test_roundtrip_nested_map() {
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir();
         let mut cg = make_gen();
 
@@ -1167,6 +1110,7 @@ mod save_load_tests {
 
     #[test]
     fn test_roundtrip_array() {
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir();
         let mut cg = make_gen();
 
@@ -1205,6 +1149,7 @@ mod save_load_tests {
 
     #[test]
     fn test_roundtrip_key_order() {
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir();
         let mut cg = make_gen();
 
@@ -1233,6 +1178,7 @@ mod save_load_tests {
 
     #[test]
     fn test_too_deep_save_item_is_skipped() {
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir();
         let mut cg = make_gen();
 
@@ -1291,6 +1237,7 @@ mod save_load_tests {
 
     #[test]
     fn test_save_no_tmp_remains() {
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir();
         let mut cg = make_gen();
         let mut m = IndexMap::new();
@@ -1388,9 +1335,9 @@ fn test_panic_bak_and_corrupt_bak_coexist() {
     cg.env.globals.insert("save".to_string(), Value::Map(m));
 
     // パニック退避を作る
-    PANICKED.store(false, Ordering::Relaxed);
+    save::reset_panic_state();
     save_globals(&cg.env.globals, dir.path()).expect("1回目のsave失敗");
-    PANICKED.store(true, Ordering::Relaxed);
+    save::mark_panicked();
     save_globals(&cg.env.globals, dir.path()).expect("2回目のsave失敗");
     assert!(dir.path().join(PANIC_BAK).exists(), "パニック退避が作られていない");
 
@@ -1407,7 +1354,7 @@ fn test_panic_bak_and_corrupt_bak_coexist() {
     let bak = std::fs::read_to_string(dir.path().join(PANIC_BAK)).unwrap();
     assert!(bak.contains("1"), "パニック退避の中身が壊れている: {}", bak);
 
-    PANICKED.store(false, Ordering::Relaxed);
+    save::reset_panic_state();
 }
 
 
@@ -1492,7 +1439,7 @@ fn test_save_json_huge_talk_jitter_does_not_crash_init() {
         m.insert("x".to_string(), Value::Number(1.0));
         cg.env.globals.insert("save".to_string(), Value::Map(m));
 
-        PANICKED.store(false, Ordering::Relaxed);
+        save::reset_panic_state();
         save_globals(&cg.env.globals, dir.path()).expect("1回目のsave失敗");
         assert!(!dir.path().join("save.json.panic.bak").exists(), "パニックしていないのにbakが作られている");
 
@@ -1502,7 +1449,7 @@ fn test_save_json_huge_talk_jitter_does_not_crash_init() {
             m.insert("x".to_string(), Value::Number(2.0));
             m
         }));
-        PANICKED.store(true, Ordering::Relaxed);
+        save::mark_panicked();
         save_globals(&cg.env.globals, dir.path()).expect("2回目のsave失敗");
 
         assert!(dir.path().join("save.json.panic.bak").exists(), "パニック後の保存でbakが作られていない");
@@ -1511,7 +1458,7 @@ fn test_save_json_huge_talk_jitter_does_not_crash_init() {
         let cur = std::fs::read_to_string(dir.path().join("save.json")).unwrap();
         assert!(cur.contains("2"), "本体が最新の内容になっていない: {}", cur);
 
-        PANICKED.store(false, Ordering::Relaxed);
+        save::reset_panic_state();
     }
 
     #[test]
@@ -1523,11 +1470,11 @@ fn test_save_json_huge_talk_jitter_does_not_crash_init() {
         m.insert("x".to_string(), Value::Number(1.0));
         cg.env.globals.insert("save".to_string(), Value::Map(m));
 
-        PANICKED.store(true, Ordering::Relaxed);
+        save::mark_panicked();
         save_globals(&cg.env.globals, dir.path()).expect("save失敗");
         assert!(!dir.path().join("save.json.panic.bak").exists(), "退避元が無いのにbakが作られている");
 
-        PANICKED.store(false, Ordering::Relaxed);
+        save::reset_panic_state();
     }
 
 }
@@ -2040,5 +1987,151 @@ mod charset_tests {
             assert_eq!(second_line, "Charset: UTF-8", "{}", s);
             assert_eq!(s.matches("Charset:").count(), 1, "{}", s);
         }
+    }
+}
+
+
+// ── 自動保存と save_now ──
+#[cfg(test)]
+mod autosave_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn ghost(main: &str, save: Option<&str>) -> TempDir {
+        let dir = tempfile::tempdir().expect("tempdir作成失敗");
+        std::fs::write(dir.path().join("config.toml"), "[characters]\n\"湊\" = \"\\\\0\"\n").unwrap();
+        std::fs::create_dir(dir.path().join("talks")).unwrap();
+        std::fs::write(dir.path().join("talks").join("main.mnt"), main).unwrap();
+        if let Some(s) = save {
+            std::fs::write(dir.path().join("save.json"), s).unwrap();
+        }
+        dir
+    }
+
+    fn boot(dir: &Path) {
+        let state = init(dir).expect("init失敗");
+        *lock_state() = Some(state);
+    }
+
+    /// 自動保存の予定時刻を過ぎた状態にする
+    fn make_autosave_due(dir: &Path) {
+        let mut s = lock_state();
+        let cg = &mut s.as_mut().unwrap().codegen;
+        cg.saver.start(dir, 1, Instant::now() - Duration::from_secs(2));
+    }
+
+    fn send(id: &str, ref3: &str) -> String {
+        handle_request(&format!(
+            "GET SHIORI/3.0\r\nID: {}\r\nSender: SSP\r\nCharset: UTF-8\r\nReference3: {}\r\n\r\n", id, ref3
+        ))
+    }
+
+    fn saved(dir: &Path) -> serde_json::Value {
+        std::fs::read_to_string(dir.join("save.json")).ok()
+            .map(|s| serde_json::from_str(&s).expect("save.jsonが壊れている"))
+            .unwrap_or(serde_json::Value::Null)
+    }
+
+    #[test]
+    fn minute_change_autosaves_even_when_not_talkable() {
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = ghost("OnBoot => {\n    global save.n = 7\n    湊: a\n}\n", None);
+        boot(dir.path());
+
+        send("OnBoot", "");
+        // まだ間隔（既定300秒）が過ぎていない
+        send("OnMinuteChange", "0");
+        assert!(saved(dir.path()).is_null(), "間隔の前に保存している");
+
+        make_autosave_due(dir.path());
+        send("OnBoot", "");
+        assert!(saved(dir.path()).is_null(), "OnMinuteChange以外で保存している");
+        // Reference3が1でない（喋れない）ときも保存し、応答は204のまま
+        let res = send("OnMinuteChange", "0");
+        assert!(res.contains("204"), "{}", res);
+        assert_eq!(saved(dir.path())["save"]["n"], 7.0);
+        *lock_state() = None;
+    }
+
+    #[test]
+    fn failed_load_never_autosaves() {
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let original = r#"{"save":{"n":42}}"#;
+        let dir = ghost("OnBoot {\n    湊: a\n}\n", Some(original));
+        boot(dir.path());
+        assert!(lock_state().as_ref().unwrap().load_failed);
+        {
+            let mut s = lock_state();
+            let state = s.as_mut().unwrap();
+            let far = Instant::now() + Duration::from_secs(100_000);
+            state.codegen.saver.autosave(&state.codegen.env.globals, dir.path(), far);
+        }
+        send("OnBoot", "");
+        send("OnMinuteChange", "1");
+        assert_eq!(std::fs::read_to_string(dir.path().join("save.json")).unwrap(), original);
+        *lock_state() = None;
+    }
+
+    #[test]
+    fn save_now_writes_at_the_point_of_call() {
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = ghost(
+            "OnBoot => {\n    global save.n = 1\n    save_now()\n    global save.n = 2\n    湊: ${save_now()}/${save_now()}\n    @{\n        save.n = 3\n    }\n}\n",
+            None,
+        );
+        boot(dir.path());
+        let res = send("OnBoot", "");
+        assert!(res.contains("Value: \\0true/true\\e"), "{}", res);
+        assert_eq!(saved(dir.path())["save"]["n"], 2.0, "呼んだ時点の値になっていない");
+        assert_eq!(saved(dir.path())["system"]["talk_interval"], 300.0);
+        *lock_state() = None;
+    }
+
+    #[test]
+    fn save_now_is_limited_per_event() {
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = ghost(
+            "OnBoot => {\n    let ok = 0\n    for (let i = 0; i < 12; i++) {\n        global save.n += 1\n        if (save_now()) {\n            ok += 1\n        }\n    }\n    湊: ${ok}\n}\n",
+            None,
+        );
+        boot(dir.path());
+        for expected in [10.0, 22.0] {
+            let res = send("OnBoot", "");
+            assert!(res.contains("Value: \\010\\e"), "{}", res);
+            assert!(res.contains("1イベントあたり10回まで"), "警告が出ていない: {}", res);
+            // 2回目のイベントでは回数が0に戻っている
+            assert_eq!(saved(dir.path())["save"]["n"], expected);
+        }
+        *lock_state() = None;
+    }
+
+    #[test]
+    fn save_now_at_top_level_does_not_write() {
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let original = r#"{"save":{"n":42},"system":{"talk_interval":60}}"#;
+        let dir = ghost(
+            "global system.talk_interval = 999\nglobal work.r = save_now()\n\nOnBoot => {\n    湊: ${work.r}\n}\n",
+            Some(original),
+        );
+        boot(dir.path());
+        assert_eq!(std::fs::read_to_string(dir.path().join("save.json")).unwrap(), original);
+        let res = send("OnBoot", "");
+        assert!(res.contains("Value: \\0false\\e"), "{}", res);
+        assert!(res.contains("読み込み中には使えません"), "{}", res);
+        *lock_state() = None;
+    }
+
+    #[test]
+    fn user_func_named_save_now_wins() {
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = ghost(
+            "func save_now() {\n    return \"自作\"\n}\n\nOnBoot => {\n    global save.n = 1\n    湊: ${save_now()}\n}\n",
+            None,
+        );
+        boot(dir.path());
+        let res = send("OnBoot", "");
+        assert!(res.contains("Value: \\0自作\\e"), "{}", res);
+        assert!(saved(dir.path()).is_null());
+        *lock_state() = None;
     }
 }

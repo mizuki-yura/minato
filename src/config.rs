@@ -33,6 +33,11 @@ pub struct Settings {
     #[serde(default = "default_talk_jitter")]
     pub talk_jitter_secs: u64,
 
+    /// 自動保存の間隔（秒）。0なら自動保存しない。
+    /// save.jsonのsystem.*には保存しないので、いつもconfig.tomlの値が使われる。
+    #[serde(default = "default_autosave_interval")]
+    pub autosave_interval_secs: u64,
+
     #[serde(default)]  // デフォルトはfalse
     pub debug_log: bool,
 
@@ -49,6 +54,7 @@ impl Default for Settings {
             encoding: "UTF-8".to_string(),
             talk_interval_secs: 300,
             talk_jitter_secs: 180,
+            autosave_interval_secs: default_autosave_interval(),
             debug_log: false,
             auto_newline: default_auto_newline(),
         }
@@ -78,6 +84,7 @@ impl Settings {
 }
 fn default_talk_interval() -> u64 {300}
 fn default_talk_jitter() -> u64 {180}
+fn default_autosave_interval() -> u64 {300}
 // ── 読み込み ─────────────────────────────────────────────
 // 変更後
 impl Config {
@@ -160,6 +167,13 @@ fn test_backslash_escape_handled_by_toml_parser_alone() {
     assert_eq!(tag.as_bytes()[0], b'\\');
     assert_eq!(tag.as_bytes()[1], b'0');
 }
+#[test]
+fn test_autosave_interval() {
+    assert_eq!(parse("[characters]\n").settings.autosave_interval_secs, 300);
+    assert_eq!(parse("[settings]\n").settings.autosave_interval_secs, 300);
+    assert_eq!(parse("[settings]\nautosave_interval_secs = 0\n").settings.autosave_interval_secs, 0);
+}
+
 #[test]
 fn test_encoding_values() {
     assert!(parse("[settings]\nencoding = \"UTF-8\"\n").settings.response_is_utf8());

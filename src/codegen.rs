@@ -677,6 +677,7 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "to_hankaku", "to_zenkaku",
     "pow", "sign", "exp", "ln", "log10", "sum",
         "file_read", "file_write", "file_append", "file_move",
+    "save_now",
 ];
 
 pub fn is_builtin(name: &str) -> bool {
@@ -1063,6 +1064,8 @@ fn call_builtin(name: &str, vals: Vec<Value>, env: &Env) -> Value {
         // draw は変数を書き換えるので、本来は eval_expr_full で処理する。
         // ここに来るのは &Env 版の eval_expr から呼ばれたときだけで、書き戻せないので何も引かない
         "draw" => Value::Null,
+        // save_now も同じ。&Env では保存の状態を更新できないので、保存しなかったことを返す
+        "save_now" => Value::Bool(false),
    "unique" => match vals.first() {
     Some(Value::Array(arr)) => {
         let mut result: Vec<Value> = Vec::new();
@@ -1311,6 +1314,8 @@ pub struct Codegen {
     /// 実行中の文の位置（ファイル名, 行番号）。エラーメッセージの前置に使う。
     pub current_loc: Option<(std::sync::Arc<str>, u32)>,
     pub ghost_dir: PathBuf,
+    /// 起動中のsave.jsonへの保存（自動保存とsave_now）
+    pub saver: crate::save::Saver,
     /// ロード済みSAORI DLLのキャッシュ。IndexMapの挿入順を
     /// 「最近使った順」に保つLRUとして使う（先頭=最古、末尾=最新）。
     /// SAORI_CACHE_LIMITを超えたら先頭からshift_remove_indexし、
@@ -1407,6 +1412,7 @@ impl Codegen {
             errors: vec![],
             current_loc: None,
             ghost_dir,
+            saver: Default::default(),
             saori_cache: IndexMap::new(),
             saori_timed_out: HashSet::new(),
             home_root,
@@ -1473,6 +1479,7 @@ impl Codegen {
     fn reset_for_event(&mut self) {
 
         self.env.reset_runtime_state();
+        self.saver.reset_for_event();
         self.errors.clear();
         self.current_loc = None;
          self.spoken_scopes.clear();
@@ -2022,6 +2029,15 @@ else {
     append_script_log(&format!("[SCRIPT] {}", msg), &self.ghost_dir);
     Value::Null
 }
+// その場でsave.jsonに書く。変更がなくて書かなかったときもtrue
+"save_now" => match self.saver.save_now(&self.env.globals, &self.ghost_dir) {
+    Ok(()) => Value::Bool(true),
+    Err(msg) => {
+        append_log!(msg);
+        self.push_err("warning", msg);
+        Value::Bool(false)
+    }
+},
 "talk_exists" => {
     let name = vals.first().map(|v| v.to_display()).unwrap_or_default();
     Value::Bool(!name.is_empty() && (self.talks.contains_key(&name) || self.env.funcs.contains_key(&name)))
@@ -2084,7 +2100,7 @@ else {
         Ok(b) => b,
         Err(msg) => { self.file_warn(format!("{}: 「{}」", msg, p)); return Value::Bool(false); }
     };
-    // save_globalsと同じくtmp+renameにして、書き込み中に落ちても
+    // save.jsonの保存と同じくtmp+renameにして、書き込み中に落ちても
     // 既存ファイルが半端な内容で残らないようにする
     let mut tmp_name = full.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(".minato.tmp");
