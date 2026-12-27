@@ -12,6 +12,7 @@ mod runtime;
 mod saori;
 mod save;
 mod budget;
+mod memory;
 pub mod analyzer;
 pub mod diagnostic;
 // CLI・GUIチェッカー共通の読み込み〜解析処理
@@ -575,6 +576,8 @@ if let Some(codegen::Value::Map(ref m)) = codegen.env.globals.get("system") {
     }
 }
 
+// 台本とセーブデータの分は、値のメモリの上限に数えない
+codegen.env.memory.rebase();
 // ここまで来たら台本もsystem.*も確定しているので、起動中の保存を許可する
 codegen.saver.start(dir, config.settings.autosave_interval_secs, Instant::now());
 
@@ -600,6 +603,7 @@ fn apply_top_globals(
     for (path, op, expr) in globals {
         let val = codegen.eval_expr_full(expr);
         let resolved = codegen.resolve_path_segments(path);
+        if !codegen.can_store(&val, resolved.len()) { continue; }
         for w in codegen.env.set_path_resolved(&resolved, op, val) {
             codegen.errors.push(("warning".to_string(), w));
         }

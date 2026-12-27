@@ -1,6 +1,7 @@
 // codegen.rs
 // ASTからSAKURAスクリプトへの変換器
 use crate::DEBUG_LOG;
+use crate::budget::{Reason, Step};
 use crate::Ordering;
 use std::path::{Path, PathBuf};   // ← PathBuf 単独から変更
 use encoding_rs::SHIFT_JIS;
@@ -99,6 +100,11 @@ pub struct Env {
     /// このイベント処理中に、get_property/saoriの応答を待っていた時間。
     /// 遅いSAORIのせいで無関係なループが時間切れにならないよう、処理時間から除く。
     external_wait: std::cell::Cell<Duration>,
+    /// 台本の値が使うメモリの上限
+    pub memory: crate::memory::MemoryLimit,
+    /// 結果が大きすぎて、計算をやめた関数があったか。&Envしか持たない関数から
+    /// Codegenに知らせるためのもので、文の終わりか代入のときに回収する。
+    oversized: std::cell::Cell<bool>,
 }
 
 impl Env {
@@ -111,6 +117,8 @@ impl Env {
             call_depth: 0,
             external_call_count: std::cell::Cell::new(0),
             external_wait: std::cell::Cell::new(Duration::ZERO),
+            memory: Default::default(),
+            oversized: std::cell::Cell::new(false),
         }
     }
 
@@ -297,6 +305,15 @@ pub fn set_var_path(&mut self, path: &[PathSegment], op: &AssignOp, val: Value) 
         self.call_depth = 0;
         self.external_call_count.set(0);
         self.external_wait.set(Duration::ZERO);
+        self.oversized.set(false);
+    }
+
+    /// これからbytesだけ確保してよいか。だめなら、そのことをoversizedに残す。
+    /// 1回の計算で元の何倍にも膨らむ処理は、作り終わってからでは遅いので先に確かめる。
+    fn can_allocate(&self, bytes: usize) -> bool {
+        let ok = bytes <= self.memory.room();
+        if !ok { self.oversized.set(true); }
+        ok
     }
 }
 
@@ -869,17 +886,25 @@ fn call_builtin(name: &str, vals: Vec<Value>, env: &Env) -> Value {
             _ => Value::Bool(false),
         },
         "replace" => match (vals.first(), vals.get(1), vals.get(2)) {
-            (Some(s), Some(from), Some(to)) =>
-                Value::Str(s.to_display().replace(from.to_display().as_str(), to.to_display().as_str())),
+            (Some(s), Some(from), Some(to)) => {
+                let (s, from, to) = (s.to_display(), from.to_display(), to.to_display());
+                let count = s.matches(from.as_str()).count();
+                let size = (s.len() - count * from.len()).saturating_add(count.saturating_mul(to.len()));
+                if !env.can_allocate(size) { return Value::Null; }
+                Value::Str(s.replace(from.as_str(), &to))
+            }
             _ => Value::Null,
         },
         "split" => match (vals.first(), vals.get(1)) {
             (Some(s), Some(sep)) => {
                 let sep_s = sep.to_display();
+                let text = s.to_display();
+                let count = if sep_s.is_empty() { text.chars().count() } else { text.matches(sep_s.as_str()).count() + 1 };
+                if !env.can_allocate(split_size(text.len(), count)) { return Value::Null; }
                 let parts: Vec<Value> = if sep_s.is_empty() {
-                    s.to_display().chars().map(|c| Value::Str(c.to_string())).collect()
+                    text.chars().map(|c| Value::Str(c.to_string())).collect()
                 } else {
-                    s.to_display().split(sep_s.as_str()).map(|p| Value::Str(p.to_string())).collect()
+                    text.split(sep_s.as_str()).map(|p| Value::Str(p.to_string())).collect()
                 };
                 Value::Array(parts)
             }
@@ -914,14 +939,18 @@ fn call_builtin(name: &str, vals: Vec<Value>, env: &Env) -> Value {
         },
         "regex_replace" => match (vals.first(), vals.get(1), vals.get(2)) {
             (Some(s), Some(pat), Some(rep)) => match Regex::new(&pat.to_display()) {
-                Ok(re) => Value::Str(re.replace_all(&s.to_display(), rep.to_display().as_str()).to_string()),
+                Ok(re) => regex_replace_all(&re, &s.to_display(), &rep.to_display(), env).map(Value::Str).unwrap_or(Value::Null),
                 Err(_) => vals.first().cloned().unwrap_or(Value::Null),
             },
             _ => Value::Null,
         },
         "regex_split" => match (vals.first(), vals.get(1)) {
             (Some(s), Some(pat)) => match Regex::new(&pat.to_display()) {
-                Ok(re) => Value::Array(re.split(&s.to_display()).map(|p| Value::Str(p.to_string())).collect()),
+                Ok(re) => {
+                    let text = s.to_display();
+                    if !env.can_allocate(split_size(text.len(), re.find_iter(&text).count() + 1)) { return Value::Null; }
+                    Value::Array(re.split(&text).map(|p| Value::Str(p.to_string())).collect())
+                }
                 Err(_) => Value::Array(vec![vals.first().cloned().unwrap_or(Value::Null)]),
             },
             _ => Value::Array(vec![]),
@@ -929,7 +958,11 @@ fn call_builtin(name: &str, vals: Vec<Value>, env: &Env) -> Value {
         "join" => match vals.first() {
             Some(Value::Array(arr)) => {
                 let sep = vals.get(1).map(|v| v.to_display()).unwrap_or_default();
-                Value::Str(arr.iter().map(|v| v.to_display()).collect::<Vec<_>>().join(&sep))
+                let parts: Vec<String> = arr.iter().map(|v| v.to_display()).collect();
+                let size = parts.iter().map(String::len).sum::<usize>()
+                    .saturating_add(sep.len().saturating_mul(parts.len().saturating_sub(1)));
+                if !env.can_allocate(size) { return Value::Null; }
+                Value::Str(parts.join(&sep))
             }
             _ => Value::Str(String::new()),
         },
@@ -1318,8 +1351,8 @@ pub struct Codegen {
     pub errors: Vec<(String, String)>,
     /// MAX_ERRORS_PER_EVENTを超えたため、errorsに入れなかった件数
     omitted_errors: usize,
-    /// このイベントで処理量の上限を超えたときの警告文
-    stop_warning: Option<String>,
+    /// このイベントで処理量やメモリの上限を超えたときの警告文
+    stop_warnings: Vec<String>,
     /// このイベントで使った処理量
     pub budget: crate::budget::Budget,
     /// 実行中の文の位置（ファイル名, 行番号）。エラーメッセージの前置に使う。
@@ -1417,6 +1450,39 @@ fn wait_external<T>(env: &Env, f: impl FnOnce() -> T) -> T {
     r
 }
 
+/// 要素をcount個に分けた配列のおおよその大きさ。1文字でも1つのValueになるので、
+/// 元の文字列の何十倍にもなる。
+fn split_size(text_len: usize, count: usize) -> usize {
+    count.saturating_mul(std::mem::size_of::<Value>()).saturating_add(text_len)
+}
+
+/// Regex::replace_allと同じ結果を作る。途中で大きくなりすぎたらNone。
+fn regex_replace_all(re: &Regex, s: &str, rep: &str, env: &Env) -> Option<String> {
+    let refs = rep.matches('$').count();
+    let mut out = String::new();
+    let mut last = 0;
+    for caps in re.captures_iter(s) {
+        let m = caps.get(0)?;
+        // $0 などの1つにつき、最大で一致した部分の全体が入る
+        let grow = (m.start() - last).saturating_add(rep.len()).saturating_add(refs.saturating_mul(m.len()));
+        if !env.can_allocate(grow) { return None; }
+        out.push_str(&s[last..m.start()]);
+        caps.expand(rep, &mut out);
+        last = m.end();
+    }
+    out.push_str(&s[last..]);
+    Some(out)
+}
+
+/// 配列・マップの入れ子がleft段より深いか。left段までしか潜らない。
+fn deeper_than(v: &Value, left: usize) -> bool {
+    match v {
+        Value::Array(a) => left == 0 || a.iter().any(|x| deeper_than(x, left - 1)),
+        Value::Map(m) => left == 0 || m.values().any(|x| deeper_than(x, left - 1)),
+        _ => false,
+    }
+}
+
 enum FlowControl {
     Return(Value),
     Break,
@@ -1433,7 +1499,7 @@ impl Codegen {
             selector: TalkSelector::new(),
             errors: vec![],
             omitted_errors: 0,
-            stop_warning: None,
+            stop_warnings: vec![],
             budget: Default::default(),
             current_loc: None,
             ghost_dir,
@@ -1507,7 +1573,7 @@ impl Codegen {
         self.saver.reset_for_event();
         self.budget.reset();
         self.omitted_errors = 0;
-        self.stop_warning = None;
+        self.stop_warnings.clear();
         self.errors.clear();
         self.current_loc = None;
          self.spoken_scopes.clear();
@@ -1606,6 +1672,7 @@ self.current_scope = None;
         // call先から戻った後のエラーが呼び出し先の行番号にならないよう、必ず元に戻す
         let prev = self.current_loc.replace((spanned.file.clone(), spanned.line));
         let r = self.gen_stmt_inner(&spanned.node, out);
+        if self.env.oversized.take() { self.stop(Reason::Memory); }
         self.current_loc = prev;
         r
     }
@@ -1645,18 +1712,60 @@ self.current_scope = None;
     /// ループの1周、または関数・トークの呼び出し1回分の処理量を使う。
     /// falseなら上限を超えているので、ループを抜けるか、呼び出しをやめること。
     fn step(&mut self, output_len: usize) -> bool {
+        if self.env.oversized.take() || self.env.memory.room() == 0 {
+            self.stop(Reason::Memory);
+            return false;
+        }
         match self.budget.step(self.env.external_wait.get(), output_len) {
-            crate::budget::Step::Go => true,
-            crate::budget::Step::Stopped => false,
-            crate::budget::Step::JustStopped(msg) => {
-                append_log!(msg);
-                // 1イベントに1回しか出ない大事な警告なので、件数の上限に関係なく記録する
-                let msg = self.with_loc(msg);
-                self.errors.push(("warning".to_string(), msg.clone()));
-                self.stop_warning = Some(msg);
+            Step::Go => true,
+            Step::Stopped(msg) => {
+                if let Some(msg) = msg { self.report_stop(msg); }
                 false
             }
         }
+    }
+
+    /// 上限を超えたので、このイベントの残りのループと呼び出しを止める。
+    fn stop(&mut self, reason: Reason) {
+        if let Some(msg) = self.budget.stop(reason) { self.report_stop(msg); }
+    }
+
+    fn report_stop(&mut self, msg: String) {
+        append_log!(msg);
+        // 上限ごとに1イベントに1回しか出ない大事な警告なので、件数の上限に関係なく記録する
+        let msg = self.with_loc(msg);
+        self.errors.push(("warning".to_string(), msg.clone()));
+        self.stop_warnings.push(msg);
+    }
+
+    /// 値を変数に入れてよいか。falseなら入れずに、元の値を残すこと。
+    /// path_lenは代入先の区切りの数（`save.a.b` なら3）。
+    pub(crate) fn can_store(&mut self, val: &Value, path_len: usize) -> bool {
+        // 大きすぎて計算をやめた関数のNullで、元の値を消さない
+        if self.env.oversized.take() {
+            self.stop(Reason::Memory);
+            return false;
+        }
+        let small = match val {
+            Value::Null | Value::Bool(_) | Value::Number(_) => true,
+            Value::Str(s) => s.is_empty(),
+            Value::Array(a) => a.is_empty(),
+            Value::Map(m) => m.is_empty(),
+        };
+        // 上限に達していても、空にする代入は通す。止めると、台本から片付けられなくなる
+        if small { return true; }
+        if self.env.memory.room() == 0 {
+            self.stop(Reason::Memory);
+            return false;
+        }
+        // 深い入れ子は、複製や破棄の再帰でスタックがあふれてプロセスごと落ちる。
+        // save.jsonに書ける深さに揃えるので、`save.x` の2つ目までは数えない
+        let above = path_len.saturating_sub(2);
+        if deeper_than(val, crate::json::MAX_DEPTH.saturating_sub(above)) {
+            self.stop(Reason::Depth);
+            return false;
+        }
+        true
     }
 
     fn with_loc(&self, msg: String) -> String {
@@ -1684,6 +1793,7 @@ self.current_scope = None;
                 }
                 let val = self.eval_expr_full(expr);
                 append_log!(format!("let {} = {:?}", name, val));
+                if !self.can_store(&val, 1) { return None; }
                 self.env.set_local(name, val);
                 None
             }
@@ -1692,6 +1802,7 @@ self.current_scope = None;
 Stmt::Global(path, op, expr) => {
     let val = self.eval_expr_full(expr);
     let resolved = self.resolve_path_segments(path);              // ★追加
+    if !self.can_store(&val, resolved.len()) { return None; }
     append_log!(format!("before history: save={:?}", self.env.globals.get("save")));
     append_log!(format!("set_path: {:?} {:?}", resolved, val));    // ★path→resolved
     for w in self.env.set_path_resolved(&resolved, op, val) {      // ★set_path→set_path_resolved
@@ -1703,6 +1814,7 @@ Stmt::Global(path, op, expr) => {
 
 Stmt::Assign(path, op, expr) => {
     let val = self.eval_expr_full(expr);
+    if !self.can_store(&val, path.len()) { return None; }
     match path.as_slice() {
         [PathSegment::Key(key)] => self.env.set_var(key, op, val),
         _ => {
@@ -2255,6 +2367,8 @@ else {
 // 区別できるようwarningを積む必要があるため、push_errが使えるここに置く。
 "json_parse" => {
     match vals.first() {
+        // 数値だけの配列は、JSONの2文字が1つのValueになる。要素数はカンマの数で見積もる
+        Some(Value::Str(s)) if !self.env.can_allocate(split_size(s.len(), s.matches(',').count() + 1)) => Value::Null,
         Some(Value::Str(s)) => match crate::json::parse(s) {
             Ok(v) => v,
             Err(msg) => { self.push_err("warning", msg); Value::Null }
@@ -2688,7 +2802,7 @@ fn filter_alive<'t>(&mut self, candidates: &'t [Talk]) -> Vec<(usize, &'t Talk)>
     }
     // 処理量の上限を超えた警告も残す。以後のループと呼び出しが全部止まるので、
     // 捨てると動かない理由が分からなくなる。
-    kept.retain(|(level, msg)| level == "error" || self.stop_warning.as_ref() == Some(msg));
+    kept.retain(|(level, msg)| level == "error" || self.stop_warnings.contains(msg));
     self.omitted_errors = omitted_before;
     self.errors.append(&mut kept);
     alive
@@ -2704,7 +2818,7 @@ fn filter_alive<'t>(&mut self, candidates: &'t [Talk]) -> Vec<(usize, &'t Talk)>
         let deck = self.env.get_path_str(path);
         let words = args.get(1).map(|a| self.eval_expr_full(a));
         let (card, new_deck) = draw_card(deck, words.as_ref());
-        if let Some(new_deck) = new_deck {
+        if let Some(new_deck) = new_deck.filter(|d| self.can_store(d, path.len())) {
             for w in self.env.set_var_path_resolved(path, &AssignOp::Set, new_deck) {
                 self.push_err("warning", w);
             }
@@ -2806,7 +2920,7 @@ fn filter_alive<'t>(&mut self, candidates: &'t [Talk]) -> Vec<(usize, &'t Talk)>
         if let Stmt::Global(path, op, expr) = step {
             if let [PathSegment::Key(key)] = path.as_slice() {
                 let val = self.eval_expr_full(expr);
-                self.env.set_var(key, op, val);
+                if self.can_store(&val, 1) { self.env.set_var(key, op, val); }
                 return;
             }
         }
@@ -5466,13 +5580,14 @@ OnRandomTalk if(false) => {
 
     #[test]
     fn test_json_stringify_too_deep_warns_and_returns_null() {
+        // 変数に入れられるのは100段まで。そこへ1段足して渡す
         let mut cg = make_gen();
         let out = run_in(&mut cg, r#"OnBoot => {
     let v = 1
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 100; i++) {
         v = [v]
     }
-    湊: ${json_stringify(v) ?? '深すぎ'}
+    湊: ${json_stringify([v]) ?? '深すぎ'}
 }"#);
         assert_eq!(out, "\\0深すぎ\\e");
         assert!(cg.errors.iter().any(|(l, m)| l == "warning" && m.contains("深すぎます")), "{:?}", cg.errors);
