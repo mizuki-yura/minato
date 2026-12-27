@@ -96,6 +96,9 @@ pub struct Env {
     /// Cellで内部可変性を持たせている。Codegenごと（=Envごと）に独立しており、
     /// 旧実装のモジュール静的と違いテスト間で状態が漏れない。
     external_call_count: std::cell::Cell<usize>,
+    /// このイベント処理中に、get_property/saoriの応答を待っていた時間。
+    /// 遅いSAORIのせいで無関係なループが時間切れにならないよう、処理時間から除く。
+    external_wait: std::cell::Cell<Duration>,
 }
 
 impl Env {
@@ -107,6 +110,7 @@ impl Env {
             funcs: HashMap::new(),
             call_depth: 0,
             external_call_count: std::cell::Cell::new(0),
+            external_wait: std::cell::Cell::new(Duration::ZERO),
         }
     }
 
@@ -292,6 +296,7 @@ pub fn set_var_path(&mut self, path: &[PathSegment], op: &AssignOp, val: Value) 
         self.locals.push(HashMap::new());
         self.call_depth = 0;
         self.external_call_count.set(0);
+        self.external_wait.set(Duration::ZERO);
     }
 }
 
@@ -1091,7 +1096,7 @@ fn call_builtin(name: &str, vals: Vec<Value>, env: &Env) -> Value {
                 ));
                 Value::Str(String::new())
             }
-            else { Value::Str(crate::sstp::get_property(&name)) }
+            else { Value::Str(wait_external(env, || crate::sstp::get_property(&name))) }
         },
         "substr" => match vals.first() {
             Some(s) => {
@@ -1311,6 +1316,12 @@ pub struct Codegen {
     pub talks: HashMap<String, Vec<Talk>>,
     pub selector: TalkSelector,
     pub errors: Vec<(String, String)>,
+    /// MAX_ERRORS_PER_EVENTを超えたため、errorsに入れなかった件数
+    omitted_errors: usize,
+    /// このイベントで処理量の上限を超えたときの警告文
+    stop_warning: Option<String>,
+    /// このイベントで使った処理量
+    pub budget: crate::budget::Budget,
     /// 実行中の文の位置（ファイル名, 行番号）。エラーメッセージの前置に使う。
     pub current_loc: Option<(std::sync::Arc<str>, u32)>,
     pub ghost_dir: PathBuf,
@@ -1348,12 +1359,14 @@ pub struct Codegen {
 
 }
 
-const LOOP_LIMIT: usize = 2000;
+/// 1イベントで記録する警告やお知らせの上限。ループの中で警告が出続けると、
+/// 全部がErrorDescriptionに載って応答が何十MBにもなるため。
+const MAX_ERRORS_PER_EVENT: usize = 100;
 /// format()の幅・精度指定の上限。辞書スクリプトから
 /// `${format('%9999999999s', 'x')}`のような桁数を渡されると、
 /// 上限なしでは" ".repeat(pad_len)等が数十億文字の確保を試み、
 /// アロケータのhandle_alloc_errorで即abortする（catch_unwindでも
-/// panic=unwindでも捕まえられない）。LOOP_LIMITやFILE_READ_LIMIT
+/// panic=unwindでも捕まえられない）。FILE_READ_LIMIT
 /// 同様、辞書由来の値は必ずクランプする。
 const FORMAT_MAX_WIDTH: usize = 1000;
 /// saori_cacheに同時に保持するSAORI DLLの最大数。
@@ -1375,7 +1388,8 @@ const SAORI_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// saoriは1回あたり最大SAORI_CALL_TIMEOUTブロックしうる。どちらもSTATEの
 /// Mutexを保持したまま呼ばれるため、これらをwhile/for等のループ内で
 /// 繰り返し呼ぶ台本があると、上限が無ければ「1回あたりの上限×ループ回数
-/// （最大LOOP_LIMIT=2000）」までSSP全体をブロックしてしまう。
+/// （最大budget::MAX_STEPS）」までSSP全体をブロックしてしまう。
+/// 待ち時間はbudgetの処理時間に数えないので、そちらでは止まらない。
 /// この上限を設けることで、1イベントあたりの最悪ブロック時間を
 /// 「1回の上限×MAX_EXTERNAL_CALLS_PER_EVENT」に頭打ちにする。
 const MAX_EXTERNAL_CALLS_PER_EVENT: usize = 10;
@@ -1395,6 +1409,14 @@ fn consume_external_call_budget(env: &Env) -> bool {
     prev < MAX_EXTERNAL_CALLS_PER_EVENT
 }
 
+/// 外部の応答を待つ処理を実行し、かかった時間をexternal_waitに足す。
+fn wait_external<T>(env: &Env, f: impl FnOnce() -> T) -> T {
+    let start = std::time::Instant::now();
+    let r = f();
+    env.external_wait.set(env.external_wait.get() + start.elapsed());
+    r
+}
+
 enum FlowControl {
     Return(Value),
     Break,
@@ -1410,6 +1432,9 @@ impl Codegen {
             talks,
             selector: TalkSelector::new(),
             errors: vec![],
+            omitted_errors: 0,
+            stop_warning: None,
+            budget: Default::default(),
             current_loc: None,
             ghost_dir,
             saver: Default::default(),
@@ -1480,6 +1505,9 @@ impl Codegen {
 
         self.env.reset_runtime_state();
         self.saver.reset_for_event();
+        self.budget.reset();
+        self.omitted_errors = 0;
+        self.stop_warning = None;
         self.errors.clear();
         self.current_loc = None;
          self.spoken_scopes.clear();
@@ -1596,12 +1624,47 @@ self.current_scope = None;
     /// エラーを記録する。実行中の文の位置が分かればそれを前置する。
     /// メッセージはErrorDescriptionヘッダの1行に入るので改行を含めないこと。
     fn push_err(&mut self, level: &str, msg: String) {
-        let msg = match &self.current_loc {
+        if self.errors.len() >= MAX_ERRORS_PER_EVENT {
+            self.omitted_errors += 1;
+            return;
+        }
+        let msg = self.with_loc(msg);
+        self.errors.push((level.to_string(), msg));
+    }
+
+    /// 記録したエラーを取り出す。上限で省いた分があれば、その件数を最後に足す。
+    pub fn take_errors(&mut self) -> Vec<(String, String)> {
+        let mut errors = std::mem::take(&mut self.errors);
+        let omitted = std::mem::take(&mut self.omitted_errors);
+        if omitted > 0 {
+            errors.push(("warning".to_string(), format!("警告やお知らせが多すぎるため、ほか{}件を省略しました", omitted)));
+        }
+        errors
+    }
+
+    /// ループの1周、または関数・トークの呼び出し1回分の処理量を使う。
+    /// falseなら上限を超えているので、ループを抜けるか、呼び出しをやめること。
+    fn step(&mut self, output_len: usize) -> bool {
+        match self.budget.step(self.env.external_wait.get(), output_len) {
+            crate::budget::Step::Go => true,
+            crate::budget::Step::Stopped => false,
+            crate::budget::Step::JustStopped(msg) => {
+                append_log!(msg);
+                // 1イベントに1回しか出ない大事な警告なので、件数の上限に関係なく記録する
+                let msg = self.with_loc(msg);
+                self.errors.push(("warning".to_string(), msg.clone()));
+                self.stop_warning = Some(msg);
+                false
+            }
+        }
+    }
+
+    fn with_loc(&self, msg: String) -> String {
+        match &self.current_loc {
             Some((file, line)) if file.is_empty() => format!("{}行目: {}", line, msg),
             Some((file, line)) => format!("{}の{}行目: {}", file, line, msg),
             None => msg,
-        };
-        self.errors.push((level.to_string(), msg));
+        }
     }
 
     // Stmt::Forのinit/stepはSpannedでラップされていない生のStmtなので、
@@ -1666,15 +1729,10 @@ Stmt::Assign(path, op, expr) => {
 Stmt::For { init, cond, step, body } => {
     self.env.push_scope();
     self.gen_stmt_inner(init, out);
-    let mut count = 0;
     let mut result = None;
     loop {
         if !self.eval_expr_full(cond).as_bool() { break; }
-        if count >= LOOP_LIMIT {
-            self.push_err("warning", format!("for文がループ上限（{}回）に達したため打ち切りました。無限ループになっていないか確認してください", LOOP_LIMIT));
-            break;
-        }
-        count += 1;
+        if !self.step(out.len()) { break; }
         self.env.push_scope();
         match self.run_stmts(body, out) {
             Some(FlowControl::Return(v)) => { self.env.pop_scope(); result = Some(FlowControl::Return(v)); break; }
@@ -1694,10 +1752,8 @@ Stmt::For { init, cond, step, body } => {
     let mut result = None;
     match col {
         Value::Array(arr) => {
-            if arr.len() > LOOP_LIMIT {
-                self.push_err("warning", format!("foreach文の配列要素数（{}）がループ上限（{}）を超えたため、以降の要素を打ち切りました", arr.len(), LOOP_LIMIT));
-            }
-            for (i, v) in arr.iter().enumerate().take(LOOP_LIMIT) {
+            for (i, v) in arr.iter().enumerate() {
+                if !self.step(out.len()) { break; }
                 self.env.push_scope();
                 self.env.set_local(key, Value::Number(i as f64));
                 if let Some(vn) = value { self.env.set_local(vn, v.clone()); }
@@ -1711,11 +1767,8 @@ Stmt::For { init, cond, step, body } => {
             }
         }
         Value::Map(map) => {
-            if map.len() > LOOP_LIMIT {
-                self.push_err("warning", format!("foreach文のMap要素数（{}）がループ上限（{}）を超えたため、以降の要素を打ち切りました", map.len(), LOOP_LIMIT));
-            }
-            for (i, (k, v)) in map.iter().enumerate() {
-                if i >= LOOP_LIMIT { break; }
+            for (k, v) in &map {
+                if !self.step(out.len()) { break; }
                 self.env.push_scope();
                 self.env.set_local(key, Value::Str(k.clone()));
                 if let Some(vn) = value { self.env.set_local(vn, v.clone()); }
@@ -1733,15 +1786,10 @@ Stmt::For { init, cond, step, body } => {
     result
 }
 Stmt::While(cond, body) => {
-    let mut count = 0;
     let mut result = None;
     loop {
         if !self.eval_expr_full(cond).as_bool() { break; }
-        if count >= LOOP_LIMIT {
-            self.push_err("warning", format!("while文がループ上限（{}回）に達したため打ち切りました。無限ループになっていないか確認してください", LOOP_LIMIT));
-            break;
-        }
-        count += 1;
+        if !self.step(out.len()) { break; }
         self.env.push_scope();
         match self.run_stmts(body, out) {
             Some(FlowControl::Return(v)) => { self.env.pop_scope(); result = Some(FlowControl::Return(v)); break; }
@@ -1867,6 +1915,7 @@ Expr::Call(fname, args) => {
 } else if self.talks.contains_key(fname.as_str()) {
     let mut tmp_out = String::new();
     if let Some(candidates) = self.talks.get(fname.as_str()).cloned() {
+        if !self.step(0) { return Value::Str(String::new()); }
         if self.env.call_depth > 100 {
             append_log!(format!("talk call depth limit (expr): {}", fname));
             return Value::Str(String::new());
@@ -1944,7 +1993,7 @@ else {
         };
         let mut dll_path = self.ghost_dir.clone();
         for s in &segs { dll_path.push(s); }
-        match crate::saori::SaoriDll::load(&dll_path) {
+        match wait_external(&self.env, || crate::saori::SaoriDll::load(&dll_path)) {
             Ok(dll) => {
                 if self.saori_cache.len() >= SAORI_CACHE_LIMIT {
                     // 先頭（最も長く使われていない）を追い出す。
@@ -1964,7 +2013,7 @@ else {
         }
     }
     let dll = self.saori_cache[&dll_name].clone();
-    let result = match crate::saori::request_with_timeout(dll, args, SAORI_CALL_TIMEOUT) {
+    let result = match wait_external(&self.env, || crate::saori::request_with_timeout(dll, args, SAORI_CALL_TIMEOUT)) {
         Some(r) => r,
         None => {
             append_log!(format!("saori request timeout: {}", dll_name));
@@ -2622,6 +2671,7 @@ fn resolve_file(&self, p: &str, must_exist: bool) -> Result<(PathBuf, Vec<String
 /// ※呼び出し側の本体実行より前に必ず巻き戻すこと（後にすると本体のエラーも消える）
 fn filter_alive<'t>(&mut self, candidates: &'t [Talk]) -> Vec<(usize, &'t Talk)> {
     let errors_before = self.errors.len();
+    let omitted_before = self.omitted_errors;
     let alive: Vec<(usize, &Talk)> = candidates.iter().enumerate()
         .filter(|(_, t)| t.cond.as_ref().is_none_or(|c| self.eval_expr_full(c).as_bool()))
         .collect();
@@ -2636,7 +2686,10 @@ fn filter_alive<'t>(&mut self, candidates: &'t [Talk]) -> Vec<(usize, &'t Talk)>
             append_log!(format!("[cond] {}: {}", _level, _msg));
         }
     }
-    kept.retain(|(level, _)| level == "error");
+    // 処理量の上限を超えた警告も残す。以後のループと呼び出しが全部止まるので、
+    // 捨てると動かない理由が分からなくなる。
+    kept.retain(|(level, msg)| level == "error" || self.stop_warning.as_ref() == Some(msg));
+    self.omitted_errors = omitted_before;
     self.errors.append(&mut kept);
     alive
 }
@@ -2660,6 +2713,7 @@ fn filter_alive<'t>(&mut self, candidates: &'t [Talk]) -> Vec<(usize, &'t Talk)>
     }
 
     fn call_func(&mut self, name: &str, args: Vec<Value>) -> Value {
+        if !self.step(0) { return Value::Null; }
         if self.env.call_depth > 100 { append_log!("call depth limit exceeded"); return Value::Null; }
         self.env.call_depth += 1;
         if let Some((params, body)) = self.env.funcs.get(name).cloned() {
@@ -2685,6 +2739,7 @@ fn filter_alive<'t>(&mut self, candidates: &'t [Talk]) -> Vec<(usize, &'t Talk)>
             Some(c) if !c.is_empty() => c,
             _ => return,
         };
+        if !self.step(out.len()) { return; }
         if self.env.call_depth > 100 {
             append_log!(format!("talk call depth limit: {}", name));
             return;
@@ -2726,6 +2781,7 @@ fn filter_alive<'t>(&mut self, candidates: &'t [Talk]) -> Vec<(usize, &'t Talk)>
     }
 
     fn call_func_stmt(&mut self, name: &str, args: Vec<Value>, out: &mut String) {
+    if !self.step(out.len()) { return; }
     if self.env.call_depth > 100 { append_log!("call depth limit exceeded"); return; }
     self.env.call_depth += 1;
     if let Some((params, body)) = self.env.funcs.get(name).cloned() {
@@ -4445,6 +4501,7 @@ fn test_for_loop_limit_records_warning() {
 }"#;
     let talks = parse_talks(src);
     let mut cg = make_gen();
+    cg.budget.max_steps = 50;
     let out = cg.gen_talk(&talks[0], &HashMap::new(), FIXED_TIME);
     assert_eq!(out, "\\0おわり\\e");
     assert!(
@@ -4464,6 +4521,7 @@ fn test_while_loop_limit_records_warning() {
 }"#;
     let talks = parse_talks(src);
     let mut cg = make_gen();
+    cg.budget.max_steps = 50;
     let out = cg.gen_talk(&talks[0], &HashMap::new(), FIXED_TIME);
     assert_eq!(out, "\\0おわり\\e");
     assert!(
@@ -4472,7 +4530,7 @@ fn test_while_loop_limit_records_warning() {
     );
 }
 #[test]
-fn test_foreach_over_limit_array_records_warning() {
+fn test_foreach_has_no_item_limit() {
     let src = r#"OnBoot => {
     let total = 0
     foreach big_array as v {
@@ -4487,11 +4545,8 @@ fn test_foreach_over_limit_array_records_warning() {
     cg.env.globals.insert("big_array".to_string(), Value::Array(big));
 
     let out = cg.gen_talk(&talks[0], &HashMap::new(), FIXED_TIME);
-    assert_eq!(out, "\\02000\\e"); // 2000件で打ち切られるのでtotalは2000
-    assert!(
-        cg.errors.iter().any(|(level, msg)| level == "warning" && msg.contains("ループ上限")),
-        "foreachのループ上限警告が記録されていない: {:?}", cg.errors
-    );
+    assert_eq!(out, "\\02001\\e");
+    assert!(cg.errors.is_empty(), "{:?}", cg.errors);
 }
 
 #[test]
@@ -4706,9 +4761,10 @@ fn test_for_loop_exactly_at_limit_no_warning() {
     for (let i = 0; i < {}; i++) {{
     }}
     湊: おわり
-}}"#, LOOP_LIMIT);
+}}"#, 50);
     let talks = parse_talks(&src);
     let mut cg = make_gen();
+    cg.budget.max_steps = 50;
     let out = cg.gen_talk(&talks[0], &HashMap::new(), FIXED_TIME);
     assert_eq!(out, "\\0おわり\\e");
     assert!(
@@ -4717,6 +4773,113 @@ fn test_for_loop_exactly_at_limit_no_warning() {
     );
 }
 
+
+/// 上限をmax_stepsにしてOnBootを1回実行する
+fn run_with_steps(src: &str, max_steps: usize) -> (String, Vec<(String, String)>) {
+    let mut talks: HashMap<String, Vec<Talk>> = HashMap::new();
+    for t in parse_talks(src) { talks.entry(t.event.clone()).or_default().push(t); }
+    let mut cg = Codegen::new(HashMap::from([("湊".to_string(), "\\0".to_string())]), talks.clone(), PathBuf::from("."));
+    cg.budget.max_steps = max_steps;
+    let out = cg.gen_event("OnBoot", &talks["OnBoot"], &HashMap::new(), Some(FIXED_TIME_VALUE));
+    (out.unwrap_or_default(), cg.take_errors())
+}
+const FIXED_TIME_VALUE: (i32, u32, u32, u32, u32, u32) = (2026, 1, 1, 0, 0, 0);
+
+fn limit_warnings(errors: &[(String, String)]) -> usize {
+    errors.iter().filter(|(l, m)| l == "warning" && m.contains("ループ上限")).count()
+}
+
+#[test]
+fn test_long_loop_finishes_with_default_limit() {
+    let (out, errors) = run_with_steps("OnBoot => {\n    let n = 0\n    for (let i = 0; i < 5000; i++) {\n        n += 1\n    }\n    湊: ${n}\n}", crate::budget::MAX_STEPS);
+    assert_eq!(out, "\\05000\\e");
+    assert!(errors.is_empty(), "{:?}", errors);
+}
+
+#[test]
+fn test_limit_is_shared_by_nested_and_following_loops() {
+    // 外1+内10で1周11回。50回なら、外4周(44)のあと外5周目(45)＋内5周で止まる
+    let (out, errors) = run_with_steps(
+        "OnBoot => {\n    let n = 0\n    for (let i = 0; i < 10; i++) {\n        for (let j = 0; j < 10; j++) {\n            n += 1\n        }\n    }\n    foreach [1, 2] as k {\n        n += 100\n    }\n    湊: ${n}\n}", 50);
+    assert_eq!(out, "\\045\\e");
+    assert_eq!(limit_warnings(&errors), 1, "警告は1イベントに1回だけ: {:?}", errors);
+}
+
+#[test]
+fn test_foreach_counts_toward_limit() {
+    for xs in ["[1, 2, 3, 4, 5]", "{\"a\": 1, \"b\": 2, \"c\": 3, \"d\": 4}"] {
+        let (out, errors) = run_with_steps(&format!(
+            "OnBoot => {{\n    let n = 0\n    foreach {} as k {{\n        n += 1\n    }}\n    湊: ${{n}}\n}}", xs), 3);
+        assert_eq!(out, "\\03\\e");
+        assert_eq!(limit_warnings(&errors), 1, "{:?}", errors);
+    }
+}
+
+#[test]
+fn test_doubling_calls_are_stopped() {
+    // 上限がないと2の100乗回呼ばれて終わらない。式の呼び出しと文の呼び出し、関数とトークの4通り
+    for src in [
+        "func f() {\n    return f() + f()\n}\n\nOnBoot => {\n    let x = f()\n    湊: おわり\n}",
+        "func f() {\n    f()\n    f()\n}\n\nOnBoot => {\n    f()\n    湊: おわり\n}",
+        "t => {\n    let x = t()\n    let y = t()\n}\n\nOnBoot => {\n    let x = t()\n    湊: おわり\n}",
+        "t => {\n    call t\n    call t\n}\n\nOnBoot => {\n    call t\n    湊: おわり\n}",
+    ] {
+        let mut talks: HashMap<String, Vec<Talk>> = HashMap::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.mnt");
+        std::fs::write(&path, src).unwrap();
+        let Ok((all, funcs, _)) = crate::parser::load_program(&path, &mut HashSet::new()) else { panic!("{}", src) };
+        for t in all { talks.entry(t.event.clone()).or_default().push(t); }
+        let mut cg = Codegen::new(HashMap::from([("湊".to_string(), "\\0".to_string())]), talks.clone(), PathBuf::from("."));
+        for (name, params, body) in funcs { cg.env.funcs.insert(name, (params, body)); }
+        cg.budget.max_steps = 1000;
+        let out = cg.gen_event("OnBoot", &talks["OnBoot"], &HashMap::new(), Some(FIXED_TIME_VALUE)).unwrap();
+        assert!(out.ends_with("おわり\\e"), "{}", out);
+        assert_eq!(limit_warnings(&cg.take_errors()), 1, "{}", src);
+    }
+}
+
+#[test]
+fn test_time_limit_stops_loop_and_resets_per_event() {
+    let src = "OnBoot => {\n    let n = 0\n    while (true) {\n        n += 1\n    }\n    湊: おわり\n}";
+    let talks = parse_talks(src);
+    let mut cg = make_gen();
+    cg.budget.max_time = Duration::from_millis(20);
+    for _ in 0..2 {
+        let start = std::time::Instant::now();
+        let out = cg.gen_event("OnBoot", &talks, &HashMap::new(), Some(FIXED_TIME_VALUE)).unwrap();
+        assert_eq!(out, "\\0おわり\\e");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        // 2回目のイベントでも、数え直したうえで警告が出る
+        let errors = cg.take_errors();
+        assert!(errors.len() == 1 && errors[0].1.contains("処理時間"), "{:?}", errors);
+    }
+}
+
+#[test]
+fn test_endless_dialogue_is_stopped_by_output_size() {
+    let (out, errors) = run_with_steps(&format!(
+        "OnBoot => {{\n    while (true) {{\n        湊: {}\n    }}\n}}", "あ".repeat(1000)), crate::budget::MAX_STEPS);
+    assert!(out.len() > crate::budget::MAX_OUTPUT && out.len() < crate::budget::MAX_OUTPUT + 10_000, "{}", out.len());
+    assert!(errors.len() == 1 && errors[0].1.contains("出力の長さ"), "{:?}", errors);
+}
+
+#[test]
+fn test_limit_warning_in_cond_is_kept() {
+    let (_, errors) = run_with_steps(
+        "重い => {\n    while (true) {\n    }\n    return 1\n}\n\nOnBoot if(重い() == 1) => {\n    湊: a\n}", 50);
+    assert_eq!(limit_warnings(&errors), 1, "{:?}", errors);
+}
+
+#[test]
+fn test_repeated_warnings_are_capped() {
+    // 1周に1件の警告を250件出したあと、無限ループで止まる。上限の警告は件数制限に負けない
+    let (_, errors) = run_with_steps(
+        "OnBoot => {\n    let xs = [1]\n    for (let i = 0; i < 250; i++) {\n        let _ = xs[5]\n    }\n    while (true) {\n    }\n    湊: a\n}", 300);
+    assert_eq!(errors.len(), MAX_ERRORS_PER_EVENT + 2, "{:?}", errors);
+    assert_eq!(limit_warnings(&errors), 1);
+    assert!(errors.last().unwrap().1.contains("ほか150件"), "{:?}", errors.last());
+}
 
 #[test]
 fn test_call_depth_resets_at_start_of_gen_event() {

@@ -11,6 +11,7 @@ mod config;
 mod runtime;
 mod saori;
 mod save;
+mod budget;
 pub mod analyzer;
 pub mod diagnostic;
 // CLI・GUIチェッカー共通の読み込み〜解析処理
@@ -546,7 +547,7 @@ if let Some(sys) = persisted_system {
 // トップレベルglobalの評価中に出たエラーをここで回収する。
 // 放置すると最初のイベント（通常OnBoot）のerrorsに混ざり、
 // OnBootのトークが原因であるかのように表示されてしまう。
-let top_global_errors: Vec<(String, String)> = codegen.errors.drain(..)
+let top_global_errors: Vec<(String, String)> = codegen.take_errors().into_iter()
   .filter(|(level, _)| level == "error" || level == "warning")
     .map(|(level, msg)| (level, format!("台本トップレベルのglobal文: {}", msg)))
     .collect();
@@ -734,7 +735,7 @@ state.codegen.env.globals.insert("status".to_string(), Value::Map(status_map));
     ) {
         Some(s) => s,
     None => {
-    let mut errors: Vec<(String, String)> = state.codegen.errors.drain(..).collect();
+    let mut errors: Vec<(String, String)> = state.codegen.take_errors();
     if DEBUG_LOG.load(Ordering::Relaxed) {
         let mut all = std::mem::take(&mut state.init_errors); all.append(&mut errors);
         if !all.is_empty() {
@@ -757,7 +758,7 @@ if actual_event == "OnRandomTalk" || actual_event == "OnAITalk" {
     );
 }
 let mut errors: Vec<(String, String)> = std::mem::take(&mut state.init_errors);
-errors.append(&mut state.codegen.errors);
+errors.append(&mut state.codegen.take_errors());
 
 // ↓ 追加: system.* の変更を STATE に即時反映
 if let Some(Value::Map(ref m)) = state.codegen.env.globals.get("system") {

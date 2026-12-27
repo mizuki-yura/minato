@@ -103,7 +103,7 @@ OnRandomTalk => {
 - 比較は `==` `!=` `<` `<=` `>` `>=`、論理は `&&` `||` `!` です。
 - `for` の更新に書けるのは `i++` `i--` `i += n` `i -= n` だけです。
 - `foreach items as i` と変数を1つだけ書くと、それは**添字**（マップならキー）です。
-- ループは最大2000回で止まります。
+- ループは、1イベントの合計で100万回か10秒を超えると打ち切られます。
 - セリフの直後の行に `n += 1` などを書くと、セリフの続きとして出力されます。代入はセリフより前に書きます。
 
 → [if / else](control/if.md)・[for / foreach](control/for.md)・[while](control/while.md)・[match](control/match.md)・[break / continue / return](control/flow.md)
